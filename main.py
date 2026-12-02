@@ -30,6 +30,11 @@ GENDERS = {"1": "Male","2": "Female"}
 BANKS = {"1": "BCA", "2": "Mandiri", "3": "BNI", "4": "BRI"}
 
 STATUSES = {"1": "Active", "2": "On Leave", "3": "Suspended", "4": "Terminated"}
+
+### Age limits for employment (used by birth date validation)
+MIN_EMPLOYEE_AGE = 17
+MAX_EMPLOYEE_AGE = 65
+
 ## /===== Database =====/
 ### Dummy Data
 data = [
@@ -96,7 +101,7 @@ FIELD_LABELS = {
     "hire_date": "Hire Date",
 }
 
-# No Empty 
+# No Empty
 def get_nonempty_input(prompt):
     """Keeps asking until the user provides a non-blank value."""
     value = input(prompt).strip()
@@ -125,6 +130,9 @@ def get_validated_number(prompt, num_type=int, min_value=None):
 
 # Date Validator
 def get_valid_date(prompt):
+    """Validates only the date FORMAT (YYYY-MM-DD). Does not check whether the date
+    makes sense in context (e.g. not in the future, after/before another date) —
+    see get_valid_birth_date() and get_valid_hire_date() for those business rules."""
     while True:
         date_input = input(prompt).strip()
         try:
@@ -133,6 +141,30 @@ def get_valid_date(prompt):
         except ValueError:
             print("[X] Invalid date. Use YYYY-MM-DD format.")
 
+# Birth Date Validator (format + age range, rejects future dates implicitly)
+def get_valid_birth_date(prompt):
+    """Valid date format AND a plausible working age (17-65 years old).
+    This also rules out birth dates in the future, since those would compute
+    as a negative or near-zero age."""
+    while True:
+        date_input = get_valid_date(prompt)
+        birth = datetime.strptime(date_input, "%Y-%m-%d")
+        age_years = (datetime.now() - birth).days / 365.25
+        if MIN_EMPLOYEE_AGE <= age_years <= MAX_EMPLOYEE_AGE:
+            return date_input
+        print(f"[X] Employee age must be between {MIN_EMPLOYEE_AGE} and {MAX_EMPLOYEE_AGE} years old "
+              f"(calculated age: {age_years:.1f}).")
+
+# Hire Date Validator (format + must be after birth date)
+def get_valid_hire_date(prompt, birth_date_str):
+    """Valid date format AND strictly after the employee's birth date."""
+    birth = datetime.strptime(birth_date_str, "%Y-%m-%d")
+    while True:
+        date_input = get_valid_date(prompt)
+        hire = datetime.strptime(date_input, "%Y-%m-%d")
+        if hire > birth:
+            return date_input
+        print("[X] Hire date must be after the employee's birth date.")
 
 # Digit Validator
 def get_digits_input(prompt, min_length=1, label="digits only"):
@@ -167,8 +199,13 @@ def select_from_menu(title, options):
 
 # Confirmation Choice
 def confirm(prompt):
-    """Single reusable yes/no prompt. Returns True only on 'y'."""
-    return input(prompt).strip().lower() == "y"
+    """Single reusable yes/no prompt. Keeps re-asking (with an explicit error
+    message) until the user enters exactly 'y' or 'n'. Returns True only for 'y'."""
+    while True:
+        choice = input(prompt).strip().lower()
+        if choice in ("y", "n"):
+            return choice == "y"
+        print("[X] Invalid input. Please enter 'y' or 'n'.")
 
 def parse_id_list(raw_input):
     """Splits a comma/space separated string of IDs into a clean,
@@ -233,23 +270,25 @@ def generate_emp_id(dept_prefix):
 # Each collector prompts the user and returns a validated value for that field.
 # Reused by add_data()'s edit-a-field submenu AND update_data() so the same
 # validation logic and prompt text is written exactly once.
+# NOTE: "hire_date" is intentionally NOT in this dict. Its validity depends on
+# the employee's birth_date, so it needs an extra argument and is collected via
+# get_valid_hire_date() directly at its call sites instead of a zero-arg lambda.
 
 FIELD_COLLECTORS = {
-    "employee_name": lambda: get_nonempty_input("Enter Employee Name: "),
+    "employee_name": lambda: get_nonempty_input("Enter Employee Name: ").title(),
     "gender": lambda: select_from_menu("Select Gender:", GENDERS)[1],
-    "nationality": lambda: get_nonempty_input("Enter Nationality: "),
-    "birth_date": lambda: get_valid_date("Birth Date (YYYY-MM-DD): "),
+    "nationality": lambda: get_nonempty_input("Enter Nationality: ").title(),
+    "birth_date": lambda: get_valid_birth_date("Birth Date (YYYY-MM-DD): "),
     "phone_number": lambda: get_digits_input(
         "Enter Phone Number: ", 10, "a valid numeric phone number (min 10 digits)"
     ),
     "email": lambda: get_valid_email("Enter Email: "),
-    "position": lambda: get_nonempty_input("Enter Position: "),
+    "position": lambda: get_nonempty_input("Enter Position: ").title(),
     "employment_status": lambda: select_from_menu("Select Employment Status:", STATUSES)[1],
     "bank_name": lambda: select_from_menu("Select Bank Name:", BANKS)[1],
     "bank_account": lambda: get_digits_input("Enter Bank Account Number: ", 1, "digits only"),
     "salary": lambda: get_validated_number("Enter Salary (IDR): ", int, min_value=1),
     "national_id": lambda: collect_unique_national_id("Enter new National ID / Passport: "),
-    "hire_date": lambda: get_valid_date("Hire Date (YYYY-MM-DD): "),
 }
 
 # Field order shown to the user for each screen (number -> field key).
@@ -323,8 +362,19 @@ def format_display_value(field_key, value):
 ## /===== CRUD Program =====/
 
 def add_data():
+    """Register a new employee. Flow: [1] Add new / [2] Back sub-menu -> pick
+    department (drives the auto-generated Employee ID) -> collect and validate
+    every remaining field -> preview summary with (y) save / (e) edit a field /
+    (c) cancel -> on save, append to `data` and print the full saved profile."""
     print("\n== ADD EMPLOYEE DATA ==")
-### Department selection
+    print(" [1] Add New Employee")
+    print(" [2] Back to Main Menu")
+    entry_choice = input("Insert choice (1-2): ").strip()
+    if entry_choice != "1":
+        print("[-->] Returning to main menu.")
+        return
+
+    ### Department selection
     dept_choice, selected_dept = select_from_menu("Select Department:", DEPARTMENTS)
     dept_prefix = DEPARTMENTS[dept_choice]["prefix"]
 
@@ -334,10 +384,16 @@ def add_data():
         return
     print(f"Generated Employee ID: {employee_id}")
 
-    # Collect all remaining fields using the shared collectors
+    # Collect all remaining fields using the shared collectors.
+    # hire_date is handled separately since its validity depends on birth_date.
     values = {"department": selected_dept}
     for _, field_key in ADD_FIELD_ORDER:
-        values[field_key] = FIELD_COLLECTORS[field_key]()
+        if field_key == "hire_date":
+            values[field_key] = get_valid_hire_date(
+                "Hire Date (YYYY-MM-DD): ", values["birth_date"]
+            )
+        else:
+            values[field_key] = FIELD_COLLECTORS[field_key]()
 
     # Preview / confirm / edit loop
     while True:
@@ -366,6 +422,7 @@ def add_data():
             data.append(new_employee)
             print(f"\n[V] Employee '{values['employee_name']}' has successfully been "
                   f"added with ID: {employee_id}!")
+            print_employee_detail(new_employee)
             return
 
         elif confirmation == "c":
@@ -375,22 +432,46 @@ def add_data():
         elif confirmation == "e":
             edit_choice = input("Enter the field number you want to correct (1-13): ").strip()
             if edit_choice == "1":
-                dept_choice, selected_dept = select_from_menu("Change Department:", DEPARTMENTS)
-                dept_prefix = DEPARTMENTS[dept_choice]["prefix"]
-                employee_id = generate_emp_id(dept_prefix)
-                print(f"New ID Generated: {employee_id}")
+                new_dept_choice, new_selected_dept = select_from_menu("Change Department:", DEPARTMENTS)
+                new_dept_prefix = DEPARTMENTS[new_dept_choice]["prefix"]
+                new_employee_id = generate_emp_id(new_dept_prefix)
+                if new_employee_id is None:
+                    print(f"[X] Cannot switch to {new_selected_dept}: ID limit reached for "
+                          f"this department. Department left unchanged ({selected_dept}).")
+                else:
+                    selected_dept = new_selected_dept
+                    dept_prefix = new_dept_prefix
+                    employee_id = new_employee_id
+                    print(f"New ID Generated: {employee_id}")
             else:
                 field_key = dict(ADD_FIELD_ORDER).get(edit_choice)
-                if field_key:
-                    values[field_key] = FIELD_COLLECTORS[field_key]()
-                else:
+                if not field_key:
                     print("[X] Invalid field number choice!")
+                elif field_key == "hire_date":
+                    values[field_key] = get_valid_hire_date(
+                        "Hire Date (YYYY-MM-DD): ", values["birth_date"]
+                    )
+                elif field_key == "birth_date":
+                    values[field_key] = FIELD_COLLECTORS[field_key]()
+                    # The previously entered hire_date may no longer be valid
+                    # against the newly changed birth_date - re-check it.
+                    birth = datetime.strptime(values["birth_date"], "%Y-%m-%d")
+                    hire = datetime.strptime(values["hire_date"], "%Y-%m-%d")
+                    if hire <= birth:
+                        print("[!] The existing hire date is no longer valid with this birth date.")
+                        values["hire_date"] = get_valid_hire_date(
+                            "Re-enter Hire Date (YYYY-MM-DD): ", values["birth_date"]
+                        )
+                else:
+                    values[field_key] = FIELD_COLLECTORS[field_key]()
         else:
             print("[X] Invalid option. Please press 'y', 'e', or 'c'.")
 
 
-
 def view_data():
+    """Read-only reporting menu: view the full employee table (optionally
+    sorted), search for one or more employees by ID or name (with a
+    search-again prompt on a miss), or filter the active roster by department."""
     while True:
         print("\n== VIEW EMPLOYEE RECORDS ==")
         print("[1] View All Employees Summary")
@@ -427,24 +508,28 @@ def view_data():
             print_employee_table(display_list)
 
         elif choice == "2":
-            search_choice = input("\nSearch by [1] Employee ID or [2] Employee Name: ").strip()
+            while True:
+                search_choice = input("\nSearch by [1] Employee ID or [2] Employee Name: ").strip()
 
-            if search_choice == "1":
-                emp_id = input("Enter Employee ID (e.g., FIN001): ").strip().upper()
-                employee = search_employee_by_id(emp_id)
-                employees = [employee] if employee else []
-            elif search_choice == "2":
-                name = input("Enter Employee Name: ").strip()
-                employees = search_employee_by_name(name)
-            else:
-                print("[X] Invalid choice.")
-                employees = []
+                if search_choice == "1":
+                    emp_id = input("Enter Employee ID (e.g., FIN001): ").strip().upper()
+                    employee = search_employee_by_id(emp_id)
+                    employees = [employee] if employee else []
+                elif search_choice == "2":
+                    name = input("Enter Employee Name: ").strip()
+                    employees = search_employee_by_name(name)
+                else:
+                    print("[X] Invalid choice.")
+                    continue
 
-            if employees:
-                for employee in employees:
-                    print_employee_detail(employee)
-            else:
+                if employees:
+                    for employee in employees:
+                        print_employee_detail(employee)
+                    break
+
                 print("[X] No employee found.")
+                if not confirm("Search again? (y/n): "):
+                    break
 
         elif choice == "3":
             dept_choice, target_dept = (None, None)
@@ -467,8 +552,13 @@ def view_data():
         else:
             print("[X] Invalid option. Please insert a number between 1 and 4.")
 
+
 ### Update
 def update_data():
+    """Update menu: modify one or more fields on an existing employee profile
+    (staged and reviewed together before a single save), or view the log of
+    every past modification. Employee ID, National ID, Department, and Hire
+    Date are locked and cannot be changed here."""
     while True:
         print("\n== UPDATE EMPLOYEE RECORDS ==")
         print(" [1] Modify Existing Employee Profile")
@@ -483,52 +573,95 @@ def update_data():
                 continue
 
             print_id_name_dept_list(data)
-            emp_id = input("\nEnter Employee ID to update (e.g., FIN001): ").strip().upper()
-            employee = search_employee_by_id(emp_id)
+
+            employee = None
+            while True:
+                emp_id = input("\nEnter Employee ID to update (e.g., FIN001): ").strip().upper()
+                employee = search_employee_by_id(emp_id)
+                if employee:
+                    break
+                print(f"[X] Employee with ID '{emp_id}' does not exist in the database.")
+                if not confirm("Search again? (y/n): "):
+                    break
 
             if not employee:
-                print(f"[X] Employee with ID '{emp_id}' does not exist in the database.")
                 continue
 
-            print("\n" + "=" * 55)
-            print(f"       CURRENT RECORD FOR {employee['employee_id']}")
-            print("=" * 55)
-            for number, field_key in UPDATE_FIELD_ORDER:
-                display = format_display_value(field_key, employee[field_key])
-                print(f" [{number:>2}] {FIELD_LABELS[field_key]:<18}: {display}")
-            print("-" * 55)
-            print(" Note: ID, National ID, Dept, & Hire Date are locked keys.")
-            print("=" * 55)
+            # Multiple fields can be staged here before anything is written.
+            staged = {}
 
-            edit_choice = input("\nEnter the field number you want to change (1-11) or 'c' to cancel: ").strip().lower()
-            if edit_choice == "c":
-                print("[!] Update operation cancelled.")
-                continue
+            while True:
+                print("\n" + "=" * 55)
+                header = f"       CURRENT RECORD FOR {employee['employee_id']}"
+                print(header + ("  (staged changes pending)" if staged else ""))
+                print("=" * 55)
+                for number, field_key in UPDATE_FIELD_ORDER:
+                    current_value = staged.get(field_key, employee[field_key])
+                    display = format_display_value(field_key, current_value)
+                    marker = "  *" if field_key in staged else ""
+                    print(f" [{number:>2}] {FIELD_LABELS[field_key]:<18}: {display}{marker}")
+                print("-" * 55)
+                print(" Note: ID, National ID, Dept, & Hire Date are locked keys.")
+                if staged:
+                    print(" (*) marks a staged, unsaved change.")
+                print("=" * 55)
 
-            field_key = dict(UPDATE_FIELD_ORDER).get(edit_choice)
-            if not field_key:
-                print("[X] Invalid choice configuration input.")
-                continue
+                edit_choice = input(
+                    "\nEnter a field number to change, 'y' to save all staged changes, "
+                    "or 'c' to cancel: "
+                ).strip().lower()
 
-            old_value = employee[field_key]
-            new_value = FIELD_COLLECTORS[field_key]()
+                if edit_choice == "c":
+                    print("[!] Update operation cancelled. No values written.")
+                    break
 
-            display_new = format_display_value(field_key, new_value)
-            display_old = format_display_value(field_key, old_value)
-            print(f"\n[!] Staged modification: Changing '{field_key}' from '{display_old}' to '{display_new}'")
+                if edit_choice == "y":
+                    if not staged:
+                        print("[!] No changes staged yet. Pick a field number first.")
+                        continue
 
-            if confirm("Confirm modification permanent rewrite? (y) to update, (any key) to drop: "):
-                updated_history_log.append({
-                    "employee_id": employee["employee_id"],
-                    "employee_name": employee["employee_name"],
-                    "modified_field": field_key.replace("_", " ").title(),
-                    "old_value": display_old,
-                    "new_value": display_new,
-                })
-                employee[field_key] = new_value
-                print("\n[V] Success! Employee record updated permanently.")
-            else:
-                print("[!] Process abandoned. No values written.")
+                    print("\n[!] Staged modifications:")
+                    for field_key, new_value in staged.items():
+                        display_old = format_display_value(field_key, employee[field_key])
+                        display_new = format_display_value(field_key, new_value)
+                        print(f"   - {FIELD_LABELS[field_key]:<18}: '{display_old}' -> '{display_new}'")
+
+                    if confirm("\nConfirm saving these changes permanently? (y/n): "):
+                        for field_key, new_value in staged.items():
+                            old_value = employee[field_key]
+                            updated_history_log.append({
+                                "employee_id": employee["employee_id"],
+                                "employee_name": employee["employee_name"],
+                                "modified_field": field_key.replace("_", " ").title(),
+                                "old_value": format_display_value(field_key, old_value),
+                                "new_value": format_display_value(field_key, new_value),
+                            })
+                            employee[field_key] = new_value
+                        print("\n[V] Success! Employee record updated permanently.")
+                        print_employee_detail(employee)
+                    else:
+                        print("[!] Process abandoned. No values written.")
+                    break
+
+                field_key = dict(UPDATE_FIELD_ORDER).get(edit_choice)
+                if not field_key:
+                    print("[X] Invalid choice configuration input.")
+                    continue
+
+                new_value = FIELD_COLLECTORS[field_key]()
+
+                if field_key == "birth_date":
+                    hire = datetime.strptime(employee["hire_date"], "%Y-%m-%d")
+                    birth = datetime.strptime(new_value, "%Y-%m-%d")
+                    if birth >= hire:
+                        print("[X] Birth date must be before the employee's hire date "
+                              f"({employee['hire_date']}). Change not staged.")
+                        continue
+
+                staged[field_key] = new_value
+                print(f"[V] '{FIELD_LABELS[field_key]}' staged as "
+                      f"'{format_display_value(field_key, new_value)}'. "
+                      "Pick another field, or 'y' to save.")
 
         elif choice == "2":
             if not updated_history_log:
@@ -550,8 +683,99 @@ def update_data():
         else:
             print("[X] Invalid option choice number.")
 
+
+def recycle_bin_menu():
+    """Recycle Bin sub-menu, split out of delete_data(): view trashed
+    records, restore a single record, or batch-restore several records
+    back into the active `data` list."""
+    while True:
+        print("\n== RECYCLE BIN ==")
+        print(" [1] View Trash List")
+        print(" [2] Restore a Deleted Employee")
+        print(" [3] Batch Restore Multiple Employees")
+        print(" [4] Back to Delete Menu")
+
+        bin_choice = input("Insert choice (1-4): ").strip()
+
+        if bin_choice == "1":
+            if not recycle_bin:
+                print("\n[!] The Recycle Bin is empty.")
+                continue
+            print_id_name_dept_list(recycle_bin, id_header="TRASHED ID")
+
+        elif bin_choice == "2":
+            if not recycle_bin:
+                print("\n[!] No records available to restore.")
+                continue
+
+            restore_id = input("\nEnter the Employee ID you wish to restore: ").strip().upper()
+            target_restore = next((e for e in recycle_bin if e["employee_id"] == restore_id), None)
+
+            if target_restore:
+                print(f"\nStaged Restore: Bringing back '{target_restore['employee_name']}' "
+                      f"({target_restore['employee_id']})")
+                if confirm("Confirm restoration to active database? (y/n): "):
+                    data.append(target_restore)
+                    recycle_bin.remove(target_restore)
+                    print(f"\n[V] Success! {restore_id} is now back in the active employee records.")
+                    print_employee_table([target_restore])
+                else:
+                    print("[!] Restore process dropped.")
+            else:
+                print(f"[X] ID '{restore_id}' was not found inside the Recycle Bin.")
+
+        elif bin_choice == "3":
+            if not recycle_bin:
+                print("\n[!] No records available to restore.")
+                continue
+
+            print_id_name_dept_list(recycle_bin, id_header="TRASHED ID")
+            raw_ids = input(
+                "\nEnter Employee IDs to restore, separated by commas or spaces: "
+            ).strip()
+            requested_ids = parse_id_list(raw_ids)
+
+            if not requested_ids:
+                print("[X] No valid IDs entered.")
+                continue
+
+            matched, unmatched = [], []
+            for emp_id in requested_ids:
+                target = next((e for e in recycle_bin if e["employee_id"] == emp_id), None)
+                (matched if target else unmatched).append(target or emp_id)
+
+            if unmatched:
+                print(f"[!] These IDs were not found in the Recycle Bin and will be skipped: "
+                      f"{', '.join(unmatched)}")
+
+            if not matched:
+                print("[X] None of the entered IDs matched a recycled record.")
+                continue
+
+            print(f"\nStaged Restore: Bringing back {len(matched)} record(s):")
+            for employee in matched:
+                print(f" - {employee['employee_id']} | {employee['employee_name']}")
+
+            if confirm("\nConfirm restoration of these records to the active database? (y/n): "):
+                for employee in matched:
+                    data.append(employee)
+                    recycle_bin.remove(employee)
+                print(f"\n[V] Success! {len(matched)} record(s) restored to active employee records.")
+                print_employee_table(matched)
+            else:
+                print("[!] Batch restore dropped. No records were restored.")
+
+        elif bin_choice == "4":
+            break
+        else:
+            print("[X] Invalid option selection.")
+
+
 def delete_data():
-     while True:
+    """Delete menu: soft-delete a single employee or several at once (both
+    moved to the Recycle Bin, never erased outright), or open the Recycle
+    Bin to view/restore previously deleted records."""
+    while True:
         print("\n== DELETE EMPLOYEE RECORDS ==")
         print(" [1] Terminate & Remove Employee Record")
         print(" [2] Batch Delete Multiple Records")
@@ -559,20 +783,27 @@ def delete_data():
         print(" [4] Back to Main Menu")
 
         choice = input("Insert choice (1-4): ").strip()
- 
+
         if choice == "1":
             if not data:
                 print("\n[!] No active employee records available to delete.")
                 continue
- 
+
             print_id_name_dept_list(data)
-            emp_id = input("\nEnter Employee ID to delete from the list above: ").strip().upper()
-            employee = search_employee_by_id(emp_id)
- 
-            if not employee:
+
+            employee = None
+            while True:
+                emp_id = input("\nEnter Employee ID to delete from the list above: ").strip().upper()
+                employee = search_employee_by_id(emp_id)
+                if employee:
+                    break
                 print(f"[X] Employee with ID '{emp_id}' does not exist in the active database.")
+                if not confirm("Search again? (y/n): "):
+                    break
+
+            if not employee:
                 continue
- 
+
             print("\n" + "!" * 45)
             print("        CRITICAL ACTION: CONFIRM RECORD")
             print("!" * 45)
@@ -583,41 +814,42 @@ def delete_data():
             print("!" * 45)
             print(" Note: Record will be moved to the Recycle Bin.")
             print("=" * 45)
- 
+
             if confirm(f"\nAre you sure you want to delete {employee['employee_name']}? (y/n): "):
                 recycle_bin.append(employee)
                 data.remove(employee)
                 print(f"\n[V] Success! Record '{emp_id}' has been moved to the Recycle Bin.")
+                print_employee_table([employee])
             else:
                 print("[!] Deletion process aborted.")
- 
+
         elif choice == "2":
             if not data:
                 print("\n[!] No active employee records available to delete.")
                 continue
- 
+
             print_id_name_dept_list(data)
             raw_ids = input(
                 "\nEnter Employee IDs to delete, separated by commas or spaces: "
             ).strip()
             requested_ids = parse_id_list(raw_ids)
- 
+
             if not requested_ids:
                 print("[X] No valid IDs entered.")
                 continue
- 
+
             matched, unmatched = [], []
             for emp_id in requested_ids:
                 employee = search_employee_by_id(emp_id)
                 (matched if employee else unmatched).append(employee or emp_id)
- 
+
             if unmatched:
                 print(f"[!] These IDs were not found and will be skipped: {', '.join(unmatched)}")
- 
+
             if not matched:
                 print("[X] None of the entered IDs matched an active record.")
                 continue
- 
+
             print("\n" + "!" * 45)
             print("     CRITICAL ACTION: CONFIRM BATCH DELETE")
             print("!" * 45)
@@ -626,101 +858,25 @@ def delete_data():
             print("!" * 45)
             print(f" Note: {len(matched)} record(s) will be moved to the Recycle Bin.")
             print("=" * 45)
- 
+
             if confirm(f"\nAre you sure you want to delete these {len(matched)} record(s)? (y/n): "):
                 for employee in matched:
                     recycle_bin.append(employee)
                     data.remove(employee)
                 print(f"\n[V] Success! {len(matched)} record(s) moved to the Recycle Bin.")
+                print_employee_table(matched)
             else:
                 print("[!] Batch deletion aborted. No records were removed.")
- 
+
         elif choice == "3":
-            while True:
-                print("\n== RECYCLE BIN ==")
-                print(" [1] View Trash List")
-                print(" [2] Restore a Deleted Employee")
-                print(" [3] Batch Restore Multiple Employees")
-                print(" [4] Back to Delete Menu")
- 
-                bin_choice = input("Insert choice (1-4): ").strip()
- 
-                if bin_choice == "1":
-                    if not recycle_bin:
-                        print("\n[!] The Recycle Bin is empty.")
-                        continue
-                    print_id_name_dept_list(recycle_bin, id_header="TRASHED ID")
- 
-                elif bin_choice == "2":
-                    if not recycle_bin:
-                        print("\n[!] No records available to restore.")
-                        continue
- 
-                    restore_id = input("\nEnter the Employee ID you wish to restore: ").strip().upper()
-                    target_restore = next((e for e in recycle_bin if e["employee_id"] == restore_id), None)
- 
-                    if target_restore:
-                        print(f"\nStaged Restore: Bringing back '{target_restore['employee_name']}' "
-                              f"({target_restore['employee_id']})")
-                        if confirm("Confirm restoration to active database? (y/n): "):
-                            data.append(target_restore)
-                            recycle_bin.remove(target_restore)
-                            print(f"\n[V] Success! {restore_id} is now back in the active employee records.")
-                        else:
-                            print("[!] Restore process dropped.")
-                    else:
-                        print(f"[X] ID '{restore_id}' was not found inside the Recycle Bin.")
- 
-                elif bin_choice == "3":
-                    if not recycle_bin:
-                        print("\n[!] No records available to restore.")
-                        continue
- 
-                    print_id_name_dept_list(recycle_bin, id_header="TRASHED ID")
-                    raw_ids = input(
-                        "\nEnter Employee IDs to restore, separated by commas or spaces: "
-                    ).strip()
-                    requested_ids = parse_id_list(raw_ids)
- 
-                    if not requested_ids:
-                        print("[X] No valid IDs entered.")
-                        continue
- 
-                    matched, unmatched = [], []
-                    for emp_id in requested_ids:
-                        target = next((e for e in recycle_bin if e["employee_id"] == emp_id), None)
-                        (matched if target else unmatched).append(target or emp_id)
- 
-                    if unmatched:
-                        print(f"[!] These IDs were not found in the Recycle Bin and will be skipped: "
-                              f"{', '.join(unmatched)}")
- 
-                    if not matched:
-                        print("[X] None of the entered IDs matched a recycled record.")
-                        continue
- 
-                    print(f"\nStaged Restore: Bringing back {len(matched)} record(s):")
-                    for employee in matched:
-                        print(f" - {employee['employee_id']} | {employee['employee_name']}")
- 
-                    if confirm("\nConfirm restoration of these records to the active database? (y/n): "):
-                        for employee in matched:
-                            data.append(employee)
-                            recycle_bin.remove(employee)
-                        print(f"\n[V] Success! {len(matched)} record(s) restored to active employee records.")
-                    else:
-                        print("[!] Batch restore dropped. No records were restored.")
- 
-                elif bin_choice == "4":
-                    break
-                else:
-                    print("[X] Invalid option selection.")
- 
+            recycle_bin_menu()
+
         elif choice == "4":
             print("[-->] Returning to main menu.")
             break
         else:
             print("[X] Invalid choice option number.")
+
 
 def view_statistics():
     """Read-only reporting feature: computes and displays aggregate
@@ -729,33 +885,33 @@ def view_statistics():
     salary overview (total/average/highest/lowest), and tenure highlights.
     Does not modify any data."""
     print("\n== EMPLOYEE STATISTICS ==")
- 
+
     if not data:
         print("[!] No employee records available for statistics.")
         return
- 
+
     total_active = len(data)
     print(f"\nTotal Active Employees   : {total_active}")
     print(f"Total Recycled Employees : {len(recycle_bin)}")
- 
+
     print("\n-- Headcount & Avg Salary by Department --")
     for dept_info in DEPARTMENTS.values():
         dept_name = dept_info["name"]
         members = [e for e in data if e["department"] == dept_name]
         avg_text = f"Rp {sum(e['salary'] for e in members) / len(members):,.0f}" if members else "N/A"
         print(f"  {dept_name:<18}: {len(members):>3} employee(s) | Avg Salary: {avg_text}")
- 
+
     print("\n-- Headcount by Gender --")
     for gender in GENDERS.values():
         count = sum(1 for e in data if e["gender"] == gender)
         print(f"  {gender:<10}: {count:>3} ({count / total_active * 100:.1f}%)")
- 
+
     print("\n-- Headcount by Employment Status --")
     for status in STATUSES.values():
         count = sum(1 for e in data if e["employment_status"] == status)
         if count:
             print(f"  {status:<12}: {count}")
- 
+
     salaries = [e["salary"] for e in data]
     highest = max(data, key=lambda e: e["salary"])
     lowest = min(data, key=lambda e: e["salary"])
@@ -764,12 +920,12 @@ def view_statistics():
     print(f"  Average Salary        : Rp {sum(salaries) / total_active:,.0f}")
     print(f"  Highest Paid          : {highest['employee_name']} ({highest['employee_id']}) - Rp {highest['salary']:,}")
     print(f"  Lowest Paid           : {lowest['employee_name']} ({lowest['employee_id']}) - Rp {lowest['salary']:,}")
- 
+
     def years_employed(emp):
         """Returns an employee's tenure in years (float) based on hire_date."""
         hire = datetime.strptime(emp["hire_date"], "%Y-%m-%d")
         return (datetime.now() - hire).days / 365.25
- 
+
     longest = max(data, key=years_employed)
     newest = min(data, key=years_employed)
     print("\n-- Tenure Overview --")
@@ -777,7 +933,7 @@ def view_statistics():
           f"({years_employed(longest):.1f} yrs, since {longest['hire_date']})")
     print(f"  Most Recently Hired   : {newest['employee_name']} "
           f"({years_employed(newest):.1f} yrs, since {newest['hire_date']})")
- 
+
     print("\n" + "=" * 55)
 
 ## /===== Main Program =====/
@@ -795,7 +951,7 @@ def main():
         print("5. View Employee Statistics")
         print("6. Exit")
         print("=" * 70)
- 
+
         choice = input("Insert your choice (1-6): ").strip()
         if choice == "1":
             add_data()
